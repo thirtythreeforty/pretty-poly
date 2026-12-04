@@ -426,78 +426,27 @@ void debug_tile(const pp_tile_t *tile) {
   debug("-----------------------\n");
 }
 
-void add_line_segment_to_nodes(const pp_point_t start, const pp_point_t end, pp_rect_t *tb) {
-  int32_t sx = start.x, sy = start.y, ex = end.x, ey = end.y;
-
-  if(ey < sy) {
-    // swap endpoints if line "pointing up", we do this because we
-    // alway skip the last scanline (so that polygons can but cleanly
-    // up against each other without overlap)
-    int32_t ty = sy; sy = ey; ey = ty;
-    int32_t tx = sx; sx = ex; ex = tx;
+void add_line_segment_to_nodes(pp_point_t start, pp_point_t end, pp_rect_t *tb) {
+  if (end.y < start.y) {
+    pp_point_t tmp = start;
+    start = end;
+    end = tmp;
   }
 
-  // early out if line is completely outside the tile, or has no gradient
-  if (ey < 0 || sy >= (int)(tb->h << _pp_antialias) || sy == ey) return;
+  const int width = tb->w << _pp_antialias;
+  const int height = tb->h << _pp_antialias;
+  // Include sample centers in [start.y, end.y), excluding horizontal edges.
+  const int first = _pp_max(0, (int)ceilf(start.y - 0.5f));
+  const int stop = _pp_min(height, (int)ceilf(end.y - 0.5f));
+  if (first >= stop) return;
 
-  debug("      + line segment from %d, %d to %d, %d\n", sx, sy, ex, ey);
-
-  // determine how many in-bounds lines to render
-  int y = _pp_max(0, sy);
-  int count = _pp_min((int)(tb->h << _pp_antialias), ey) - y;
-
-  int x = sx;
-  int e = 0;
-
-  const int xinc = _pp_sign(ex - sx);
-  const int einc = abs(ex - sx) + 1;
-  const int dy = ey - sy;
-
-  // if sy < 0 jump to the start, note this does use a divide
-  // but potentially saves many wasted loops below, so is likely worth it.
-  if (sy < 0) {
-    e = einc * -sy;
-    int xjump = e / dy;
-    e -= dy * xjump;
-    x += xinc * xjump;
+  const float dx = ((float)end.x - start.x) / ((float)end.y - start.y);
+  float x = start.x + (first + 0.5f - start.y) * dx;
+  for (int y = first; y < stop; ++y, x += dx) {
+    // Store the first sample column at or to the right of the intersection.
+    const int col = (int)ceilf(x - 0.5f);
+    nodes[y][node_counts[y]++] = _pp_max(0, _pp_min(col, width));
   }
-
-// #ifdef USE_RP2040_INTERP
-//   interp1->base[1] = full_tile_width;
-//   interp1->accum[0] = x;
-
-//   // loop over scanlines
-//   while(count--) {
-//     // consume accumulated error
-//     while(e > dy) {e -= dy; interp1->add_raw[0] = xinc;}
-
-//     // clamp node x value to tile bounds
-//     const int nx = interp1->peek[0];
-//     debug("      + adding node at %d, %d\n", x, y);
-//     // add node to node list
-//     nodes[y][node_counts[y]++] = nx;
-
-//     // step to next scanline and accumulate error
-//     y++;
-//     e += einc;
-//   }
-// #else
-  // loop over scanlines
-  while(count--) {
-    // consume accumulated error
-    while(e > dy) {e -= dy; x += xinc;}
-
-    // clamp node x value to tile bounds
-    int nx = _pp_max(_pp_min(x, (tb->w << _pp_antialias)), 0);        
-    //debug("      + adding node at %d, %d\n", x, y);
-    // add node to node list
-    nodes[y][node_counts[y]++] = nx;
-
-    // step to next scanline and accumulate error
-    y++;
-    e += einc;
-  }
-//#endif
 }
 
 void build_nodes(pp_path_t *path, pp_rect_t *tb) {
