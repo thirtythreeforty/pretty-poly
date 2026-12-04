@@ -48,6 +48,13 @@
 #define PP_TILE_BUFFER_SIZE 64
 #endif
 
+#ifndef PP_TILE_WIDTH
+#define PP_TILE_WIDTH PP_TILE_BUFFER_SIZE
+#endif
+#ifndef PP_TILE_HEIGHT
+#define PP_TILE_HEIGHT PP_TILE_BUFFER_SIZE
+#endif
+
 #ifndef PP_SCALE_TO_ALPHA
 #define PP_SCALE_TO_ALPHA 1
 #endif
@@ -258,7 +265,7 @@ pp_rect_t pp_rect_transform(pp_rect_t *r, pp_mat3_t *m) {
 
 // pp_tile_t implementation
 uint8_t pp_tile_get(const pp_tile_t *tile, const int32_t x, const int32_t y) {
-  return tile->data[(x - tile->x) + (y - tile->y) * PP_TILE_BUFFER_SIZE];
+  return tile->data[(x - tile->x) + (y - tile->y) * tile->stride];
 }
 
 pp_poly_t *pp_poly_new() {
@@ -381,14 +388,13 @@ pp_rect_t pp_polygon_bounds(pp_poly_t *p) {
   return b;
 }
 
-// buffer that each tile is rendered into before callback
-// allocate one extra byte to allow a small optimization in the row renderer
-uint8_t tile_buffer[PP_TILE_BUFFER_SIZE * PP_TILE_BUFFER_SIZE];
+// Buffer that each tile is rendered into before callback.
+uint8_t tile_buffer[PP_TILE_WIDTH * PP_TILE_HEIGHT];
 
 // polygon node buffer handles at most 16 line intersections per scanline
 // is this enough for cjk/emoji? (requires a 2kB buffer)
-int32_t nodes[PP_TILE_BUFFER_SIZE * 4][PP_MAX_NODES_PER_SCANLINE * 2];
-uint32_t node_counts[PP_TILE_BUFFER_SIZE * 4];
+int32_t nodes[PP_TILE_HEIGHT * 4][PP_MAX_NODES_PER_SCANLINE * 2];
+uint32_t node_counts[PP_TILE_HEIGHT * 4];
 
 uint8_t _pp_alpha_map_none[2] = {0, 255};
 uint8_t _pp_alpha_map_x4[5] = {0, 63, 127, 190, 255};
@@ -475,19 +481,18 @@ int compare_nodes(const void* a, const void* b) {
 }
 
 pp_rect_t render_nodes(pp_rect_t *tb) {
-  pp_rect_t rb = {PP_TILE_BUFFER_SIZE << _pp_antialias, PP_TILE_BUFFER_SIZE << _pp_antialias, 0, 0}; // render bounds
-  int maxx = 0, minx = PP_TILE_BUFFER_SIZE << _pp_antialias;
+  const int columns = tb->w << _pp_antialias;
+  const int rows = tb->h << _pp_antialias;
+  pp_rect_t rb = {columns, rows, 0, 0}; // render bounds
+  int maxx = 0, minx = columns;
   debug("  + render tile %d, %d - %d, %d\n", tb->x, tb->y, tb->w, tb->h);
 
-  for(int y = 0; y < ((int)PP_TILE_BUFFER_SIZE << _pp_antialias); y++) {
-
-    // debug("    : row %d node count %d\n", y, node_counts[y]);
-
-    if(node_counts[y] == 0) continue; // no nodes on this raster line
-
-    qsort(&nodes[y][0], node_counts[y], sizeof(int), compare_nodes);
-
-    unsigned char* row_data = &tile_buffer[(y >> _pp_antialias) * PP_TILE_BUFFER_SIZE];
+  const int shift = _pp_antialias;
+  const int samples_per_pixel = 1 << shift;
+  for (int y = 0; y < rows; ++y) {
+    if (node_counts[y] == 0) continue;
+    qsort(nodes[y], node_counts[y], sizeof(nodes[y][0]), compare_nodes);
+    unsigned char* row_data = &tile_buffer[(y >> _pp_antialias) * PP_TILE_WIDTH];
 
     for(uint32_t i = 0; i < node_counts[y]; i += 2) {
       int sx = nodes[y][i + 0];
@@ -529,13 +534,13 @@ pp_rect_t render_nodes(pp_rect_t *tb) {
     rb.h = (maxy >> _pp_antialias) - rb.y;
   }
   
-  uint8_t *p_alpha_map = _pp_alpha_map_none;
-  if(_pp_antialias == 1) p_alpha_map = _pp_alpha_map_x4;
-  if(_pp_antialias == 2) p_alpha_map = _pp_alpha_map_x16;
   #if PP_SCALE_TO_ALPHA == 1
+    const uint8_t *p_alpha_map = _pp_alpha_map_none;
+    if(_pp_antialias == 1) p_alpha_map = _pp_alpha_map_x4;
+    if(_pp_antialias == 2) p_alpha_map = _pp_alpha_map_x16;
     for(int y = rb.y; y < rb.y + rb.h; y++) {
-      unsigned char* row_data = &tile_buffer[y * PP_TILE_BUFFER_SIZE + rb.x];
-      for(int x = rb.x; x < rb.x + rb.w; x++) {      
+      unsigned char* row_data = &tile_buffer[y * PP_TILE_WIDTH + rb.x];
+      for(int x = rb.x; x < rb.x + rb.w; x++) {
         *row_data = p_alpha_map[*row_data];
         row_data++;
       }
@@ -576,9 +581,12 @@ void pp_render(pp_poly_t *polygon) {
 
   // iterate over tiles
   debug("  - processing tiles\n");
-  for(int32_t y = pb.y; y < pb.y + pb.h; y += PP_TILE_BUFFER_SIZE) {
-    for(int32_t x = pb.x; x < pb.x + pb.w; x += PP_TILE_BUFFER_SIZE) {
-      pp_rect_t tb = (pp_rect_t){.x = x, .y = y, .w = PP_TILE_BUFFER_SIZE, .h = PP_TILE_BUFFER_SIZE};
+  // Start inside the clip so a tile as wide as the clip covers it in one pass.
+  const int first_x = _pp_max(pb.x, _pp_clip.x);
+  const int stop_x = _pp_min(pb.x + pb.w, _pp_clip.x + _pp_clip.w);
+  for(int32_t y = pb.y; y < pb.y + pb.h; y += PP_TILE_HEIGHT) {
+    for(int32_t x = first_x; x < stop_x; x += PP_TILE_WIDTH) {
+      pp_rect_t tb = (pp_rect_t){.x = x, .y = y, .w = PP_TILE_WIDTH, .h = PP_TILE_HEIGHT};
       tb = pp_rect_intersection(&tb, &_pp_clip);
       debug("    : %d, %d (%d x %d)\n", tb.x, tb.y, tb.w, tb.h);
 
@@ -587,7 +595,7 @@ void pp_render(pp_poly_t *polygon) {
 
       // clear existing tile data and nodes
       memset(node_counts, 0, sizeof(node_counts));
-      memset(tile_buffer, 0, PP_TILE_BUFFER_SIZE * PP_TILE_BUFFER_SIZE);
+      memset(tile_buffer, 0, sizeof(tile_buffer));
 
       // build the nodes for each pp_path_t
       pp_path_t *path = polygon->paths;
@@ -608,8 +616,8 @@ void pp_render(pp_poly_t *polygon) {
 
       pp_tile_t tile = {        
         .x = tb.x, .y = tb.y, .w = tb.w, .h = tb.h,
-        .stride = PP_TILE_BUFFER_SIZE,
-        .data = tile_buffer + rb.x + (PP_TILE_BUFFER_SIZE * rb.y)
+        .stride = PP_TILE_WIDTH,
+        .data = tile_buffer + rb.x + (PP_TILE_WIDTH * rb.y)
       };
 
       _pp_tile_callback(&tile);
