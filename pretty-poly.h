@@ -489,6 +489,7 @@ pp_rect_t render_nodes(pp_rect_t *tb) {
 
   const int shift = _pp_antialias;
   const int samples_per_pixel = 1 << shift;
+  const uint32_t packed_step = 0x01010101u * samples_per_pixel;
   for (int y = 0; y < rows; ++y) {
     if (node_counts[y] == 0) continue;
     qsort(nodes[y], node_counts[y], sizeof(nodes[y][0]), compare_nodes);
@@ -511,10 +512,30 @@ pp_rect_t render_nodes(pp_rect_t *tb) {
 
       //debug(" - render span at %d from %d to %d\n", y, sx, ex);
 
-      // rasterise the span into the tile buffer
-      do {
-        row_data[sx >> _pp_antialias]++;
-      } while(++sx < ex);
+      const int first = sx >> shift;
+      const int last = (ex - 1) >> shift;
+      if (first == last) {
+        row_data[first] += ex - sx;
+        continue;
+      }
+
+      row_data[first] += ((first + 1) << shift) - sx;
+      int x = first + 1;
+      // Peel bytes until the word loop is aligned, or only the tail remains.
+      for (; x + 4 <= last && (uintptr_t)(row_data + x) % 4 != 0; ++x) {
+        row_data[x] += samples_per_pixel;
+      }
+      for (; x + 4 <= last; x += 4) {
+        // Coverage is at most 16 per byte, so the lanes cannot carry.
+        uint32_t packed;
+        memcpy(&packed, row_data + x, sizeof packed);
+        packed += packed_step;
+        memcpy(row_data + x, &packed, sizeof packed);
+      }
+      for (; x < last; ++x) {
+        row_data[x] += samples_per_pixel;
+      }
+      row_data[last] += ex - (last << shift);
     }
   }
 
